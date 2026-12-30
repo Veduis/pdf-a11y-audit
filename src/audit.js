@@ -12,6 +12,7 @@
  */
 import { readFileSync } from 'node:fs';
 import { loadPdf, MAX_INSTANCES_PER_RULE } from './pdf.js';
+import { normalizeText, childrenMap, descendants, elementText } from './structure-utils.js';
 import { RULES, RULE_BY_ID, MANUAL_CHECKS, SCORING, SEVERITY_WEIGHT } from '../rules/catalog.js';
 
 // Read the version from the manifest instead of duplicating it here, so the
@@ -37,54 +38,9 @@ const STRUCTURAL_RULES = new Set([
   'annotations.struct-parent',
 ]);
 
-function normalizeText(value) {
-  return String(value == null ? '' : value).replace(/\s+/g, ' ').trim();
-}
-
 function severityRank(severity) {
   const index = SEVERITY_ORDER.indexOf(severity);
   return index === -1 ? SEVERITY_ORDER.length : index;
-}
-
-function childrenMap(elements) {
-  const map = new Map();
-  for (const element of elements) {
-    if (element.parentId == null) continue;
-    if (!map.has(element.parentId)) map.set(element.parentId, []);
-    map.get(element.parentId).push(element);
-  }
-  return map;
-}
-
-function descendants(element, children) {
-  const out = [];
-  const visit = (node) => {
-    for (const child of children.get(node.id) || []) {
-      out.push(child);
-      visit(child);
-    }
-  };
-  visit(element);
-  return out;
-}
-
-function elementText(element, doc, children, seen = new Set()) {
-  if (!element || seen.has(element.id)) return '';
-  seen.add(element.id);
-  const parts = [];
-  if (element.title) parts.push(element.title);
-  if (element.alt) parts.push(element.alt);
-  if (element.actualText) parts.push(element.actualText);
-  const byPage = doc.mcidText && doc.mcidText.get(element.page);
-  for (const mcid of element.mcids || []) {
-    const text = byPage && byPage.get(mcid);
-    if (text) parts.push(text);
-  }
-  for (const child of children.get(element.id) || []) {
-    const text = elementText(child, doc, children, seen);
-    if (text) parts.push(text);
-  }
-  return normalizeText(parts.filter(Boolean).join(' '));
 }
 
 function pageLabel(page) {
@@ -113,6 +69,7 @@ function buildFindings(recorder) {
         title: rule.title,
         category: rule.category,
         severity: rule.severity,
+        tier: cfg.tier,
         page: pages[0] ?? null,
         message: `${stat.occurrences} occurrence${stat.occurrences === 1 ? '' : 's'}${pages.length ? ` across ${pages.length} page${pages.length === 1 ? '' : 's'}` : ''}.`,
         evidence: {
@@ -333,18 +290,21 @@ export async function auditPdf(filePath, options = {}) {
   evaluate('struct.heading-structure', () => {
     const { generic, numbered } = doc.structure.headingTags;
     const mixed = generic > 0 && numbered > 0;
-    let multipleHeadingChildren = 0;
+    // PDF/UA-1 §7.4.4 forbids multiple generic <H> heading children under a
+    // single parent node; numbered H1-H6 siblings under Document/Part/Sect/Div
+    // are valid strongly structured headings.
+    let multipleGenericHeadings = 0;
     for (const [, kids] of children.entries()) {
-      const headings = kids.filter((kid) => kid.role === 'H' || /^H[1-6]$/.test(kid.role));
-      if (headings.length > 1) multipleHeadingChildren += 1;
+      const genericHeadings = kids.filter((kid) => kid.role === 'H');
+      if (genericHeadings.length > 1) multipleGenericHeadings += 1;
     }
-    if (mixed || multipleHeadingChildren) {
+    if (mixed || multipleGenericHeadings) {
       add('struct.heading-structure', {
         message: [
           mixed ? 'The document mixes generic H tags with numbered H1-H6 tags.' : '',
-          multipleHeadingChildren ? `${multipleHeadingChildren} node(s) contain more than one heading child.` : '',
+          multipleGenericHeadings ? `${multipleGenericHeadings} node(s) contain more than one generic H heading child.` : '',
         ].filter(Boolean).join(' '),
-        evidence: { generic, numbered, multipleHeadingChildren },
+        evidence: { generic, numbered, multipleGenericHeadings },
       });
     }
   });
@@ -396,9 +356,19 @@ export async function auditPdf(filePath, options = {}) {
   }
 
   function rowWidths(info) {
-    return info.rows.map((row) => {
+    const carry = new Map();
+    return info.rows.map((row, rowIndex) => {
       const cells = info.rowCells.get(row.id) || [];
-      return cells.reduce((sum, cell) => sum + (Number(cell.attributes.colSpan) || 1), 0);
+      let width = carry.get(rowIndex) || 0;
+      for (const cell of cells) {
+        const colSpan = Number(cell.attributes.colSpan) || 1;
+        const rowSpan = Number(cell.attributes.rowSpan) || 1;
+        width += colSpan;
+        for (let offset = 1; offset < rowSpan; offset += 1) {
+          carry.set(rowIndex + offset, (carry.get(rowIndex + offset) || 0) + colSpan);
+        }
+      }
+      return width;
     });
   }
 
@@ -424,10 +394,6 @@ export async function auditPdf(filePath, options = {}) {
       if (width !== firstWidth) return false;
     }
     return true;
-  }
-
-  for (const tableId of ['tables.no-headers', 'tables.empty-header', 'tables.scope', 'tables.no-rows', 'tables.irregular', 'tables.syntax', 'tables.headers-resolution']) {
-    evaluate(tableId, () => {});
   }
 
   evaluate('tables.no-headers', () => {
@@ -523,7 +489,6 @@ export async function auditPdf(filePath, options = {}) {
   });
 
   // ---- Forms --------------------------------------------------------------
-  evaluate('figures.empty-alt', () => {});
   evaluate('fields.accessible-name', () => {
     for (const field of doc.fields) {
       if (!field.terminal) continue;
@@ -632,17 +597,19 @@ export async function auditPdf(filePath, options = {}) {
     if (!tagged) return;
     let orphanTotal = 0;
     let ignoredEmpty = 0;
+    let checkedTextMcids = 0;
     let heuristic = false;
     const orphanPages = new Set();
     for (let page = 1; page <= pageCount; page += 1) {
       const content = doc.contentByPage.get(page);
       if (!content) continue;
       const pageTree = doc.parentTree.byPage.get(page);
-      const pagePrefix = doc.pagePrefixes && page + 1 ? `p${doc.pagePrefixes[page - 1]}R` : '';
+      const pagePrefix = doc.pagePrefixes && doc.pagePrefixes[page - 1] != null ? `p${doc.pagePrefixes[page - 1]}R` : '';
       const structureMcids = new Set(doc.structure.mcidByPage.get(page) || []);
       for (const item of content.markedContent) {
         if (item.artifact) continue;
         if (item.hasContent === false) { ignoredEmpty += 1; continue; }
+        checkedTextMcids += 1;
         let entries = null;
         if (item.prefix) entries = doc.parentTree.byStream.get(item.prefix) || null;
         if (!entries && pageTree && (!item.prefix || item.prefix === pagePrefix)) entries = pageTree.entries;
@@ -667,7 +634,7 @@ export async function auditPdf(filePath, options = {}) {
       });
     } else if (heuristic) {
       skip('order.mcid-orphan', 'No parent tree entries were available; the structure-tree fallback found no orphans.');
-    } else if (ignoredEmpty > 0) {
+    } else if (checkedTextMcids === 0 && ignoredEmpty > 0) {
       skip('order.mcid-orphan', `${ignoredEmpty} marked-content sequence(s) without extracted text were ignored; graphics-only content cannot be checked from the text layer.`);
     }
   });
@@ -685,7 +652,10 @@ export async function auditPdf(filePath, options = {}) {
   evaluate('order.mcid-order', () => {
     if (!tagged) return;
     for (const [page, structuralMcids] of doc.structure.mcidByPage.entries()) {
-      const contentMcids = (doc.contentByPage.get(page)?.markedContent || []).map((item) => item.mcid);
+      const pagePrefix = doc.pagePrefixes && doc.pagePrefixes[page - 1] != null ? `p${doc.pagePrefixes[page - 1]}R` : '';
+      const contentMcids = (doc.contentByPage.get(page)?.markedContent || [])
+        .filter((item) => !item.artifact && (!item.prefix || !pagePrefix || item.prefix === pagePrefix))
+        .map((item) => item.mcid);
       const common = new Set(structuralMcids.filter((mcid) => contentMcids.includes(mcid)));
       const a = structuralMcids.filter((mcid) => common.has(mcid));
       const b = contentMcids.filter((mcid) => common.has(mcid));
@@ -851,6 +821,7 @@ export async function auditPdf(filePath, options = {}) {
       marked: doc.structure.marked,
       parentTree: hasParentTree,
       pdfuaClaim: claimPdfua,
+      pdfuaPart: doc.pdfuaPart || '',
       encrypted: doc.encrypted,
       accessibilityExtraction: doc.encryption.allowsAccessibility,
       headerVersion: doc.headerVersion,
@@ -903,7 +874,7 @@ export async function auditPdf(filePath, options = {}) {
     limitations: [
       'Automated checks cannot certify conformance, and the triage scores are not PDF/UA conformance scores.',
       'This is a heuristic triage tool, not a PDF/UA validator. Use veraPDF or PAC plus a screen reader for conformance decisions.',
-      'Colour contrast, alt-text quality, OCR accuracy and the meaning of the reading order require human review.',
+      'Color contrast, alt-text quality, OCR accuracy and the meaning of the reading order require human review.',
       'The audit inspects the PDF file, not the customer website or third-party embeds.',
       'A missing finding is not proof of accessibility; malformed PDFs can hide structure from any parser.',
     ],

@@ -5,22 +5,25 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { auditPdf, VERSION } from '../src/audit.js';
+import { inspectPdf, toInspectMarkdown } from '../src/inspect.js';
 import { renderHtml } from '../src/html.js';
 import { toJson, toMarkdown, toSummary, toCsvRow, CSV_HEADER, toSarif } from '../src/report.js';
 
 const HELP = `pdf-a11y-audit ${VERSION}
 
-Audit PDF accessibility locally. No upload, no account, no provider calls.
+Audit or inspect PDF accessibility locally. No upload, no account, no provider calls.
 Reports two triage scores (blocking and polish) plus cited findings. This is not
 a PDF/UA validator: use veraPDF or PAC plus a screen reader for conformance.
 
 Usage:
   pdf-a11y-audit <file.pdf> [options]
+  pdf-a11y-audit <file.pdf> --inspect [--format markdown|json]
   pdf-a11y-audit <dir> [dir...] --format csv
   pdf-a11y-audit <file.pdf> --format html --out report.html
 
 Options:
   --format <summary|markdown|json|html|csv|sarif>  Output format (default: markdown)
+  --inspect                          Inspect headings, bookmarks, figures, forms, tables, links, fonts and pages
   --out <path>                       Write output to a file; "-" writes stdout
   --severity <level>                 Only show findings at or above this severity
   --fail-on <severity|none>          Exit 1 at or above this severity (default: serious)
@@ -42,13 +45,14 @@ const SEVERITY_ORDER = ['critical', 'serious', 'moderate', 'minor', 'advisory'];
 function parseArgs(argv) {
   const options = {
     format: 'markdown', out: null, failOn: 'serious', maxFindings: 500, quiet: false,
-    severity: null, baseline: null, updateBaseline: null, paths: [],
+    inspect: false, severity: null, baseline: null, updateBaseline: null, paths: [],
   };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === '--help' || arg === '-h') { options.help = true; continue; }
     if (arg === '--version' || arg === '-v') { options.version = true; continue; }
     if (arg === '--quiet' || arg === '-q') { options.quiet = true; continue; }
+    if (arg === '--inspect') { options.inspect = true; continue; }
     if (arg === '--format' || arg === '-f') { options.format = argv[++index]; continue; }
     if (arg === '--out' || arg === '-o') { options.out = argv[++index]; continue; }
     if (arg === '--fail-on') { options.failOn = argv[++index]; continue; }
@@ -168,6 +172,22 @@ async function main() {
 
   const files = await collect(options.paths);
   if (!files.length) throw new Error('No PDF files found.');
+
+  if (options.inspect) {
+    if (files.length !== 1) throw new Error('--inspect is available for one document at a time.');
+    const inspected = await inspectPdf(files[0]);
+    const output = options.format === 'json' ? JSON.stringify(inspected, null, 2) : toInspectMarkdown(inspected);
+    if (options.out && options.out !== '-') {
+      const target = path.resolve(process.cwd(), options.out);
+      await fs.mkdir(path.dirname(target), { recursive: true });
+      await fs.writeFile(target, output.endsWith('\n') ? output : `${output}\n`, 'utf8');
+      process.stderr.write(`wrote ${target}\n`);
+    } else {
+      process.stdout.write(output.endsWith('\n') ? output : `${output}\n`);
+    }
+    return;
+  }
+
   if (options.format === 'html' && files.length !== 1) throw new Error('HTML output is available for one document at a time.');
 
   let baseline = null;
@@ -175,16 +195,27 @@ async function main() {
   const baselineKeys = new Set((baseline ? baseline.entries : []).map((entry) => `${entry.ruleId}|${entry.page == null ? '' : entry.page}`));
 
   const reports = [];
+  const errors = [];
   for (const file of files) {
-    const report = await auditPdf(file, { maxFindings: options.maxFindings, minSeverity: options.severity, signal: null });
-    if (baseline) {
-      const suppressed = new Set();
-      for (const finding of report.findings || []) if (baselineKeys.has(baselineKey(finding))) suppressed.add(finding);
-      report.summary.suppressed = suppressed.size;
-      report.baseline = { file: path.resolve(process.cwd(), options.baseline), suppressed: suppressed.size };
-      Object.defineProperty(report, '__suppressed', { value: suppressed, enumerable: false });
+    try {
+      const report = await auditPdf(file, { maxFindings: options.maxFindings, minSeverity: options.severity, signal: null });
+      if (baseline) {
+        const suppressed = new Set();
+        for (const finding of report.findings || []) if (baselineKeys.has(baselineKey(finding))) suppressed.add(finding);
+        report.summary.suppressed = suppressed.size;
+        report.baseline = { file: path.resolve(process.cwd(), options.baseline), suppressed: suppressed.size };
+        Object.defineProperty(report, '__suppressed', { value: suppressed, enumerable: false });
+      }
+      reports.push(report);
+    } catch (err) {
+      if (files.length === 1) throw err;
+      const message = String(err && err.message || err);
+      errors.push({ file, error: message });
+      process.stderr.write(`skipped ${file}: ${message}\n`);
     }
-    reports.push(report);
+  }
+  if (!reports.length) {
+    throw new Error(`No PDF could be audited.\n${errors.map((entry) => `- ${entry.file}: ${entry.error}`).join('\n')}`);
   }
 
   if (options.updateBaseline) {
@@ -204,7 +235,16 @@ async function main() {
   if (options.format === 'html') output = renderHtml(reports[0]);
   else if (options.format === 'csv') output = [CSV_HEADER, ...reports.map(toCsvRow)].join('\n');
   else if (options.format === 'sarif') output = sarifFor(reports);
-  else output = reports.map((report) => formatFor(report, options, reports.length > 1)).join('\n\n');
+  else if (options.format === 'json' && files.length > 1) {
+    output = JSON.stringify({
+      tool: 'pdf-a11y-audit',
+      version: VERSION,
+      count: reports.length,
+      failed: errors.length,
+      reports,
+      errors,
+    }, null, 2);
+  } else output = reports.map((report) => formatFor(report, options, reports.length > 1)).join('\n\n');
 
   if (options.out && options.out !== '-') {
     const target = path.resolve(process.cwd(), options.out);

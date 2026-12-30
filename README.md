@@ -25,7 +25,7 @@ black-box score. This tool is the opposite:
   manual, never reported as passed.
 - **Free:** no server, no per-document fee, no inference cost.
 
-It is built and maintained by [Remediate](https://remediatepdf.com/pdf-remediation?utm_source=pdf-a11y-audit&utm_medium=readme)
+It is built and maintained by [Remediate](https://remediatepdf.com/pdf-remediation)
 for teams publishing public-sector documents.
 
 ## Requirements
@@ -61,6 +61,10 @@ pdf-a11y-audit budget.pdf
 # A compact summary instead of the full report
 pdf-a11y-audit budget.pdf --format summary
 
+# Inspect headings, bookmarks, figures, form fields, tables, links, fonts and pages
+pdf-a11y-audit budget.pdf --inspect
+pdf-a11y-audit budget.pdf --inspect --format json
+
 # A self-contained HTML report (one document at a time)
 pdf-a11y-audit budget.pdf --format html --out budget-a11y.html
 
@@ -91,6 +95,7 @@ pdf-a11y-audit --mcp
 | Option | Default | Meaning |
 |---|---|---|
 | `--format json\|markdown\|summary\|html\|csv\|sarif` | `markdown` | Output format |
+| `--inspect` | off | Inspect structure anatomy instead of scoring |
 | `--out <path>` | stdout, or `<name>-a11y-report.html` for HTML | Write to a file |
 | `--severity <level>` | all findings | Only include findings at or above this severity |
 | `--fail-on <severity\|none>` | `serious` | Exit 1 at or above this severity |
@@ -114,7 +119,13 @@ The package exposes a stdio MCP server. It never opens a network connection.
 Every tool declares an `outputSchema`, so a client can validate the structured
 result.
 
-### Claude Desktop / Cursor / any MCP client
+### Claude Code (one-liner)
+
+```bash
+claude mcp add pdf-a11y-audit -- npx -y pdf-a11y-audit --mcp
+```
+
+### Claude Desktop / Cursor / VS Code / any MCP client
 
 ```json
 {
@@ -155,9 +166,11 @@ the form used by the registry manifest and by the `npx` configuration above.
 
 | Tool | What it does |
 |---|---|
-| `audit_pdf` | Audit one local PDF. Formats: `json`, `markdown`, `html`, `summary` (default). `minSeverity` filters findings, `maxFindings`/`offset` paginate the returned list, and `overwrite: true` is required to replace an existing output file. |
+| `audit_pdf` | Audit one local PDF. Formats: `summary` (default), `json`, `markdown`, `html`, `sarif`. `minSeverity` filters findings, `maxFindings`/`offset` paginate the returned list, `structuredContent.topFixes` summarizes top fixes, and `overwrite: true` is required to replace an existing output file. |
+| `inspect_pdf_structure` | Read-only structure inspector for metadata, heading tree, bookmarks, figures and alt text, form fields and `/TU` tooltips, tables, links, fonts and per-page text/image breakdown. |
 | `audit_batch` | Audit every PDF under one or more folders. Formats: `json`, `markdown`, `csv`. File count and folder depth are capped, symlinked PDFs are followed with loop protection, and one unreadable file fails soft instead of aborting the batch. |
-| `explain_finding` | Explain a rule, its standards mapping and its remediation. |
+| `validate_with_verapdf` | Optional local bridge to the `verapdf` CLI (`ua1`, `ua2`, `wt1a`, `wt1r`, `wcag22`, `auto`). Returns clean install guidance when veraPDF is not installed. |
+| `explain_finding` | Explain any automated rule ID or manual check ID, its standards mapping, guidance and remediation. |
 | `list_checks` | List the automated and manual check catalog. |
 | `compare_reports` | Compare two reports for the same document and list new, fixed and persisting findings. Cross-document comparisons are refused. |
 | `render_report` | Re-render an existing JSON report as HTML and write the file. `overwrite: true` is required to replace an existing file. |
@@ -166,12 +179,14 @@ File-writing tools refuse to replace an existing file unless `overwrite: true`
 is passed. Relative paths resolve against the server process working
 directory, so absolute paths are safer.
 
-### Resources and prompt
+### Resources and prompts
 
 - `remediate://rules`: the full rule catalog.
 - `remediate://methodology`: what the audit can and cannot decide.
 - `audit_and_plan`: a prompt that turns findings into a prioritized remediation
   plan without claiming conformance.
+- `triage_folder`: a prompt that batch-audits a folder, ranks the highest-risk
+  PDFs, inspects top failures and builds a phased remediation queue.
 
 ## What it checks
 
@@ -191,7 +206,7 @@ covers, among other things:
 - **Reading order:** orphaned or missing MCIDs and order mismatches.
 - **Navigation:** missing bookmarks in long documents, empty bookmark entries.
 
-The report also lists **10 manual checks** for colour contrast, alt-text
+The report also lists **10 manual checks** for color contrast, alt-text
 quality, screen-reader order, complex tables, link purpose, OCR accuracy, form
 errors and a full assistive-technology pass. An automated pass is not a
 conformance certificate, and the tool is not a substitute for veraPDF, PAC or a
@@ -208,7 +223,7 @@ Every report carries two 0-100 scores and a status:
 `summary.score` is the blocking score. The scores are computed from every
 finding before any display cap, so asking for less output cannot improve them.
 Findings are grouped per root cause, and page-level findings are counted so a
-long document is not penalised just for having more pages. Advisory findings can
+long document is not penalized just for having more pages. Advisory findings can
 never round a report to 100.
 
 The HTML report is a single file with no external fonts, images, scripts or
@@ -224,12 +239,12 @@ tracking. It includes:
 - a machine-readable JSON copy of the report in a `<script type="application/json">`
   block.
 
-It is responsive, print-friendly and supports light and dark colour schemes.
+It is responsive, print-friendly and supports light and dark color schemes.
 
 ## Design principles
 
 - **No recurring cost.** No hosted service, no inference, no storage, no account.
-- **No AI theatre.** No purple gradients, glowing blobs or "AI-powered" copy.
+- **No AI theater.** No purple gradients, glowing blobs or "AI-powered" copy.
   The report is an editorial document, not a dashboard toy.
 - **Evidence over scores.** The scores are a summary with a stated method; the
   findings are the product.
@@ -255,11 +270,11 @@ disclosure process.
 - The audit reads the PDF, not a customer's website or third-party embeds.
 - This is heuristic triage, not a PDF/UA validator. Use veraPDF or PAC plus a
   screen reader before making a conformance claim.
-- Colour contrast, alt-text quality and the meaning of the reading order require
+- Color contrast, alt-text quality and the meaning of the reading order require
   a human and a screen reader.
 - Malformed or encrypted PDFs can hide structure from any parser.
 - This is not legal advice and not a conformance certificate.
 
 ## License
 
-MIT © Veduis. Built by [Remediate](https://remediatepdf.com/pdf-remediation?utm_source=pdf-a11y-audit&utm_medium=readme).
+MIT © Veduis. Built by [Remediate](https://remediatepdf.com/pdf-remediation).

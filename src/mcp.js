@@ -10,8 +10,10 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { auditPdf, VERSION } from './audit.js';
+import { inspectPdf, toInspectMarkdown, INSPECT_SECTIONS } from './inspect.js';
+import { validateWithVerapdf, toVerapdfMarkdown, VERAPDF_FLAVOURS } from './verapdf.js';
 import { renderHtml } from './html.js';
-import { toJson, toMarkdown, toSummary, toCsvRow, CSV_HEADER, compareReports, topFixRules } from './report.js';
+import { toJson, toMarkdown, toSummary, toSarif, toCsvRow, CSV_HEADER, compareReports, topFixRules } from './report.js';
 import { RULES, RULE_BY_ID, MANUAL_CHECKS, MANUAL_BY_ID, SCORING } from '../rules/catalog.js';
 
 const DEFAULT_MAX_FINDINGS = 500;
@@ -19,9 +21,19 @@ const DEFAULT_MAX_FILES = 1000;
 const DEFAULT_MAX_DEPTH = 8;
 const SEVERITY_ENUM = ['critical', 'serious', 'moderate', 'minor', 'advisory'];
 
-const INSTRUCTIONS = `pdf-a11y-audit is a local PDF accessibility triage tool. It reads a PDF on this machine and returns cited findings plus two triage scores (blockingScore for PDF/UA-critical issues, polishScore for quality issues). It never uploads a document, never calls a model and never opens a network connection.
+const INSTRUCTIONS = `pdf-a11y-audit is a local PDF accessibility triage and inspection tool. It reads a PDF on this machine and returns cited findings plus two triage scores (blockingScore for PDF/UA-critical issues, polishScore for quality issues). It never uploads a document, never calls a model and never opens a network connection.
 
-Use format:"summary" (the default) for a compact triage verdict, "markdown" for a human-readable report, "json" for the full machine-readable report, and "html" for a self-contained report file. Relative paths and the default HTML output resolve against the server process working directory, so prefer absolute paths or pass output explicitly.
+Tools:
+- audit_pdf: Triage one PDF (format: "summary" default, "markdown", "json", "html" or "sarif").
+- inspect_pdf_structure: Inspect headings, bookmarks, figures, form fields, tables, links, fonts, metadata and page types without running a full scoring pass.
+- audit_batch: Triage a folder of PDFs (fail-soft per file).
+- validate_with_verapdf: Run an optional local veraPDF CLI validation check (ua1, ua2, wt1a, wt1r, wcag22, auto); returns clean install guidance when veraPDF is not installed.
+- explain_finding: Explain any automated rule or manual check ID.
+- list_checks: Browse the 62 automated rules and 10 manual checks.
+- compare_reports: Diff two JSON reports for the same document.
+- render_report: Re-render an existing JSON report as self-contained HTML.
+
+Relative paths and the default HTML output resolve against the server process working directory, so prefer absolute paths or pass output explicitly.
 
 The scores are triage signals, not PDF/UA conformance scores. A clean audit does not certify accessibility: manual checks (contrast, alt-text quality, reading order, OCR accuracy, screen reader pass) remain mandatory, and conformance decisions need veraPDF or PAC plus a screen reader. Writers (audit_pdf/render_report with output, format html) refuse to replace an existing file unless overwrite:true is passed.`;
 
@@ -115,10 +127,20 @@ function scoreLine(report) {
   return `${report.file.name}: ${report.summary.status} · blocking ${report.summary.blockingScore}/100 · polish ${report.summary.polishScore}/100 · ${report.summary.findings} finding${report.summary.findings === 1 ? '' : 's'} (${report.summary.occurrences} occurrences)`;
 }
 
-function envelope(report, output) {
+function envelope(report, output, includeTopFixes = false) {
   return {
     summary: report.summary,
     file: report.file,
+    ...(includeTopFixes ? {
+      topFixes: topFixRules(report, 5).map((finding) => ({
+        ruleId: finding.ruleId,
+        title: finding.title,
+        severity: finding.severity,
+        tier: finding.tier || ruleTier(finding.ruleId),
+        occurrences: finding.occurrences || 1,
+        remediation: finding.remediation,
+      })),
+    } : {}),
     ...(output ? { output } : {}),
   };
 }
@@ -151,6 +173,14 @@ const summaryEnvelopeSchema = z.object({
     occurrences: z.number(),
   }).passthrough(),
   file: z.object({ name: z.string(), bytes: z.number(), sha256: z.string() }).passthrough(),
+  topFixes: z.array(z.object({
+    ruleId: z.string(),
+    title: z.string(),
+    severity: z.string(),
+    tier: z.string(),
+    occurrences: z.number(),
+    remediation: z.string(),
+  })).optional(),
   output: z.string().optional(),
 });
 
@@ -183,10 +213,10 @@ export function createServer() {
 
   server.registerTool('audit_pdf', {
     title: 'Audit a PDF',
-    description: 'Audit one local PDF for accessibility structure, headings, tables, figures, forms, reading order, fonts, scans, metadata and navigation. Returns a compact summary by default, or Markdown, JSON or a self-contained HTML report. No upload and no model call. Scores are triage signals, not a conformance certificate.',
+    description: 'Audit one local PDF for accessibility structure, headings, tables, figures, forms, reading order, fonts, scans, metadata and navigation. Returns a compact summary by default, or Markdown, JSON, SARIF or a self-contained HTML report. No upload and no model call. Scores are triage signals, not a conformance certificate.',
     inputSchema: {
       path: z.string().describe('Path to a local PDF file (absolute, or relative to the server working directory)'),
-      format: z.enum(['summary', 'json', 'markdown', 'html']).optional().describe('Output format (default summary)'),
+      format: z.enum(['summary', 'json', 'markdown', 'html', 'sarif']).optional().describe('Output format (default summary)'),
       output: z.string().optional().describe('Write the report to this path (HTML uses <name>-a11y-report.html in the current directory when omitted)'),
       maxFindings: z.number().int().positive().max(5000).optional().describe('Maximum findings to return; scores and counts always use every finding (default 500)'),
       offset: z.number().int().min(0).optional().describe('Skip this many findings before returning them (pagination; scores are unaffected)'),
@@ -198,34 +228,115 @@ export function createServer() {
   }, async ({ path: filePath, format = 'summary', output, maxFindings, offset = 0, minSeverity, overwrite = false }, extra) => {
     try {
       const report = await enqueueAudit(() => auditPdf(filePath, { maxFindings: maxFindings || DEFAULT_MAX_FINDINGS, offset, minSeverity, signal: extra && extra.signal }));
+      if (format === 'sarif') {
+        const sarif = toSarif(report);
+        if (output) {
+          const target = await writeTarget(output, sarif, overwrite);
+          return { content: [{ type: 'text', text: `${scoreLine(report)}\n\nSARIF report: ${target}` }], structuredContent: envelope(report, target, true) };
+        }
+        return { content: [{ type: 'text', text: sarif }], structuredContent: envelope(report, undefined, true) };
+      }
       if (format === 'json') {
         const json = toJson(report);
         if (output) {
           const target = await writeTarget(output, json, overwrite);
-          return { content: [{ type: 'text', text: `${scoreLine(report)}\n\nJSON report: ${target}` }], structuredContent: envelope(report, target) };
+          return { content: [{ type: 'text', text: `${scoreLine(report)}\n\nJSON report: ${target}` }], structuredContent: envelope(report, target, true) };
         }
-        return { content: [{ type: 'text', text: json }], structuredContent: envelope(report) };
+        return { content: [{ type: 'text', text: json }], structuredContent: envelope(report, undefined, true) };
       }
       if (format === 'html') {
         const target = await writeTarget(output || defaultHtmlPath(filePath), renderHtml(report), overwrite);
-        return { content: [{ type: 'text', text: `${scoreLine(report)}\n\nHTML report: ${target}` }], structuredContent: envelope(report, target) };
+        return { content: [{ type: 'text', text: `${scoreLine(report)}\n\nHTML report: ${target}` }], structuredContent: envelope(report, target, true) };
       }
       if (format === 'markdown') {
         const markdown = toMarkdown(report);
         if (output) {
           const target = await writeTarget(output, markdown, overwrite);
-          return { content: [{ type: 'text', text: `${scoreLine(report)}\n\nMarkdown report: ${target}` }], structuredContent: envelope(report, target) };
+          return { content: [{ type: 'text', text: `${scoreLine(report)}\n\nMarkdown report: ${target}` }], structuredContent: envelope(report, target, true) };
         }
-        return { content: [{ type: 'text', text: markdown }], structuredContent: envelope(report) };
+        return { content: [{ type: 'text', text: markdown }], structuredContent: envelope(report, undefined, true) };
       }
       const summary = toSummary(report);
       if (output) {
         const target = await writeTarget(output, summary, overwrite);
-        return { content: [{ type: 'text', text: `${summary}\n\nSummary written to: ${target}` }], structuredContent: envelope(report, target) };
+        return { content: [{ type: 'text', text: `${summary}\n\nSummary written to: ${target}` }], structuredContent: envelope(report, target, true) };
       }
-      return { content: [{ type: 'text', text: summary }], structuredContent: envelope(report) };
+      return { content: [{ type: 'text', text: summary }], structuredContent: envelope(report, undefined, true) };
     } catch (err) {
       return error(`Audit failed: ${err && err.message || err}`);
+    }
+  });
+
+  server.registerTool('inspect_pdf_structure', {
+    title: 'Inspect PDF structure',
+    description: 'Inspect a local PDF’s accessibility anatomy without running a full scoring pass: metadata, heading tree, bookmarks, figures and alt text, form fields and /TU tooltips, tables, links, fonts and per-page text/image breakdown. Read-only and local.',
+    inputSchema: {
+      path: z.string().describe('Path to a local PDF file (absolute, or relative to the server working directory)'),
+      sections: z.array(z.enum(INSPECT_SECTIONS)).optional().describe('Subset of sections to return (defaults to all)'),
+      maxItems: z.number().int().positive().max(1000).optional().describe('Maximum items per section (default 100)'),
+      format: z.enum(['markdown', 'json']).optional().describe('Output format (default markdown)'),
+    },
+    outputSchema: {
+      tool: z.string(),
+      version: z.string(),
+      file: z.object({ name: z.string(), bytes: z.number(), sha256: z.string() }).passthrough(),
+      sectionsIncluded: z.array(z.string()),
+      truncated: z.object({}).passthrough(),
+      metadata: z.object({}).passthrough().optional(),
+      headings: z.object({}).passthrough().optional(),
+      outline: z.object({}).passthrough().optional(),
+      figures: z.object({}).passthrough().optional(),
+      forms: z.object({}).passthrough().optional(),
+      tables: z.object({}).passthrough().optional(),
+      links: z.object({}).passthrough().optional(),
+      fonts: z.object({}).passthrough().optional(),
+      pages: z.object({}).passthrough().optional(),
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  }, async ({ path: filePath, sections, maxItems, format = 'markdown' }, extra) => {
+    try {
+      const result = await enqueueAudit(() => inspectPdf(filePath, { sections, maxItems, signal: extra && extra.signal }));
+      const outputText = format === 'json' ? JSON.stringify(result, null, 2) : toInspectMarkdown(result);
+      return { content: [{ type: 'text', text: outputText }], structuredContent: result };
+    } catch (err) {
+      return error(`Inspect failed: ${err && err.message || err}`);
+    }
+  });
+
+  server.registerTool('validate_with_verapdf', {
+    title: 'Validate with local veraPDF',
+    description: 'Run the locally installed veraPDF CLI against a PDF for machine PDF/UA or WTPDF conformance validation (never uploads). Returns structured install guidance when veraPDF is not installed on PATH.',
+    inputSchema: {
+      path: z.string().describe('Path to a local PDF file (absolute, or relative to the server working directory)'),
+      flavour: z.enum(VERAPDF_FLAVOURS).optional().describe('Validation profile flavour (default ua1)'),
+      verapdfPath: z.string().optional().describe('Path or command name for the veraPDF CLI (default verapdf)'),
+      maxRules: z.number().int().positive().max(500).optional().describe('Maximum failed rules to return (default 50)'),
+      format: z.enum(['markdown', 'json']).optional().describe('Output format (default markdown)'),
+    },
+    outputSchema: {
+      available: z.boolean(),
+      compliant: z.boolean().nullable(),
+      flavour: z.string(),
+      file: z.string(),
+      profileName: z.string().optional(),
+      statement: z.string().optional(),
+      passedRules: z.number().optional(),
+      failedRules: z.number().optional(),
+      passedChecks: z.number().optional(),
+      failedChecks: z.number().optional(),
+      totalFailureRules: z.number().optional(),
+      failures: z.array(z.object({}).passthrough()).optional(),
+      reason: z.string().optional(),
+      installHint: z.string().optional(),
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  }, async ({ path: filePath, flavour, verapdfPath, maxRules, format = 'markdown' }, extra) => {
+    try {
+      const result = await validateWithVerapdf(filePath, { flavour, verapdfPath, maxRules, signal: extra && extra.signal });
+      const outputText = format === 'json' ? JSON.stringify(result, null, 2) : toVerapdfMarkdown(result);
+      return { content: [{ type: 'text', text: outputText }], structuredContent: result };
+    } catch (err) {
+      return error(`veraPDF validation failed: ${err && err.message || err}`);
     }
   });
 
@@ -293,8 +404,8 @@ export function createServer() {
 
   server.registerTool('explain_finding', {
     title: 'Explain a finding',
-    description: 'Return the rule description, severity, tier, standards mapping and remediation guidance for a rule ID such as pdfua.tagged or figures.missing-alt.',
-    inputSchema: { ruleId: z.string().describe('Rule ID, for example figures.missing-alt') },
+    description: 'Return the rule description, severity, tier, standards mapping and remediation guidance for any automated rule ID (such as pdfua.tagged or figures.missing-alt) or manual check ID (such as manual.color-contrast).',
+    inputSchema: { ruleId: z.string().describe('Rule ID or manual check ID, for example figures.missing-alt or manual.color-contrast') },
     outputSchema: {
       ruleId: z.string(),
       title: z.string(),
@@ -304,24 +415,28 @@ export function createServer() {
       automated: z.boolean(),
       summary: z.string(),
       remediation: z.string().optional(),
+      guidance: z.string().optional(),
       standards: z.array(z.object({ name: z.string(), ref: z.string() })),
     },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   }, async ({ ruleId }) => {
     const content = explainRule(ruleId);
-    const rule = RULE_BY_ID.get(ruleId);
+    const automatedRule = RULE_BY_ID.get(ruleId);
+    const rule = automatedRule || MANUAL_BY_ID.get(ruleId);
     if (!content || !rule) return error(`Unknown rule: ${ruleId}`);
+    const isAutomated = Boolean(automatedRule);
     return {
       content: [{ type: 'text', text: content }],
       structuredContent: {
         ruleId: rule.id,
         title: rule.title,
         category: rule.category,
-        severity: rule.severity,
-        tier: ruleTier(rule.id),
-        automated: true,
+        severity: rule.severity || 'advisory',
+        tier: isAutomated ? ruleTier(rule.id) : 'info',
+        automated: isAutomated,
         summary: rule.summary,
-        remediation: rule.remediation,
+        ...(rule.remediation ? { remediation: rule.remediation } : {}),
+        ...(rule.guidance ? { guidance: rule.guidance } : {}),
         standards: rule.standards || [],
       },
     };
@@ -488,6 +603,20 @@ paths or pass an explicit output path.
       content: {
         type: 'text',
         text: `Audit the local PDF at ${filePath} with pdf-a11y-audit using format "markdown" or "json". Group findings by blocking and polish tier, identify the five fixes with the highest accessibility impact, and produce a remediation plan with an owner and acceptance criterion for each. Call out the manual checks that must be completed before claiming conformance. Do not claim the document is compliant merely because the automated audit passes: the scores are triage signals, not a conformance certificate.`,
+      },
+    }],
+  }));
+
+  server.registerPrompt('triage_folder', {
+    title: 'Triage a folder of PDFs',
+    description: 'Batch-audit a local folder, rank the highest-risk documents, inspect top failures and build a phased remediation queue.',
+    argsSchema: { path: z.string().describe('Local folder path containing PDFs') },
+  }, async ({ path: folderPath }) => ({
+    messages: [{
+      role: 'user',
+      content: {
+        type: 'text',
+        text: `Run audit_batch on the local folder ${folderPath} to triage every PDF. Rank the documents by lowest blockingScore and call out any scanned or untagged files first. For the three highest-risk PDFs, run inspect_pdf_structure (metadata, headings, forms, figures, pages) to see concrete defects. Produce a phased remediation queue with quick wins vs structural rebuilds. Do not claim conformance from automated triage scores; note that veraPDF/PAC and a screen-reader check are required for conformance claims.`,
       },
     }],
   }));

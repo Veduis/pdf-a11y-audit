@@ -561,7 +561,7 @@ function parseFields(ctx, catalog, parentTree, pageByRef, pageByNode, elementByI
   function fieldPage(dict) {
     const ownPage = pageNumberFor(ctx, lookup(ctx, dict, 'P'), pageByRef, pageByNode, null);
     if (ownPage != null) return ownPage;
-    for (const kid of rawArray(ctx, lookup(ctx, dict, 'K'))) {
+    for (const kid of rawArray(ctx, lookup(ctx, dict, 'Kids'))) {
       const kidDict = dictOfValue(ctx, kid);
       if (!kidDict) continue;
       const page = pageNumberFor(ctx, lookup(ctx, kidDict, 'P'), pageByRef, pageByNode, null);
@@ -699,7 +699,7 @@ function scanUntaggedImages(ctx, contentText, xobjects, depth = 0, inheritedStac
   if (!contentText || depth > 3) return 0;
   const stack = [...inheritedStack];
   let untagged = 0;
-  const token = /\/([A-Za-z0-9#_.+-]+)\s*(?:<<[\s\S]*?>>)?\s*(BDC|BMC)|EMC|\/([A-Za-z0-9#_.+-]+)\s+Do/g;
+  const token = /\/([A-Za-z0-9#_.+-]+)\s*(?:<<[\s\S]*?>>|\/[A-Za-z0-9#_.+-]+)?\s*(BDC|BMC)|EMC|\/([A-Za-z0-9#_.+-]+)\s+Do/g;
   let match;
   while ((match = token.exec(contentText)) !== null) {
     if (match[2]) {
@@ -839,13 +839,6 @@ async function parsePageDetails(doc, pdfDoc, options = {}) {
     const node = pdfPages[index].node;
     const annotsRaw = lookup(ctx, node, 'Annots');
     const annots = arrayOf(ctx, annotsRaw).map((value) => asDict(ctx, value)).filter(Boolean);
-    if (process.env.DEBUG_ANNOTS) {
-      const rawEntries = rawArray(ctx, annotsRaw);
-      console.error('DEBUG annots', index, annotsRaw && annotsRaw.constructor && annotsRaw.constructor.name, 'raw', rawEntries.length, 'resolved', rawEntries.map((entry) => (entry instanceof PDFRef ? 'ref' : entry && entry.constructor && entry.constructor.name)).slice(0, 4), 'mapped', annots.length);
-      const resolvedList = arrayOf(ctx, annotsRaw);
-      console.error('DEBUG arrayOf types', resolvedList.map((v) => v === null ? 'null' : v === undefined ? 'undef' : (v.constructor && v.constructor.name)), 'asDict', resolvedList.map((v) => asDict(ctx, v) ? 'dict' : 'no'));
-
-    }
     for (const annot of annots) {
       annotations.push({
         page: index + 1,
@@ -1090,7 +1083,9 @@ export async function loadPdf(filePath, options = {}) {
     const fields = parseFields(doc.context, doc.catalog, parentTree, pageByRef, pageByNode, structure.elementById);
 
     const metadataTitle = (doc.getTitle() || '').trim();
-    const claimPdfua = /pdfuaid\s*:\s*part|pdfuaid:part|<pdfuaid:part/i.test(xmp.text);
+    const pdfuaMatch = /<pdfuaid:part[^>]*>\s*([12])\s*<\/pdfuaid:part>|pdfuaid:part\s*=\s*["']([12])["']/i.exec(xmp.text);
+    const pdfuaPart = pdfuaMatch ? (pdfuaMatch[1] || pdfuaMatch[2]) : '';
+    const claimPdfua = Boolean(pdfuaMatch) || /pdfuaid\s*:\s*part/i.test(xmp.text);
     return {
       path: absolute,
       fileName: path.basename(absolute),
@@ -1115,6 +1110,7 @@ export async function loadPdf(filePath, options = {}) {
       xmpCompressed: xmp.compressed,
       xmpTitle: xmp.title,
       pdfuaClaim: claimPdfua,
+      pdfuaPart,
       encryption,
       xfa,
       optionalContent,

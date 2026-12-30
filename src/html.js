@@ -346,7 +346,7 @@ summary{cursor:pointer;font-weight:650;color:var(--navy)}
 
   <footer class="footer">
     <span><strong>Remediate</strong> · PDF remediation and accessible publishing for public-sector teams.</span>
-    <span>pdf-a11y-audit ${escapeHtml(report.version)} · triage only</span>
+    <span><a href="https://remediatepdf.com/open/pdf-a11y-audit" rel="noopener noreferrer">pdf-a11y-audit ${escapeHtml(report.version)}</a> · triage only</span>
   </footer>
 </main>
 <script type="application/json" id="audit-data">${data}</script>

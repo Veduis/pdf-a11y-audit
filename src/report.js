@@ -95,7 +95,7 @@ export function toSummary(report) {
     lines.push(`## ${label}`);
     for (const finding of findings) {
       const where = pagesLabel(finding);
-      lines.push(`- \`${finding.ruleId}\` (${finding.severity}, ${finding.occurrences}×)${where ? ` — ${where}` : ''}`);
+      lines.push(`- \`${finding.ruleId}\` (${finding.severity}, ${finding.occurrences}×) — ${finding.title}${where ? ` (${where})` : ''}`);
     }
     lines.push('');
   };

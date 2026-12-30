@@ -6,8 +6,11 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { makeFixtures } from './fixtures.js';
 import { auditPdf, VERSION } from '../src/audit.js';
+import { inspectPdf } from '../src/inspect.js';
+import { validateWithVerapdf } from '../src/verapdf.js';
 import { renderHtml } from '../src/html.js';
-import { toMarkdown, toJson, toSummary, compareReports, toCsvRow, toSarif, CSV_HEADER } from '../src/report.js';
+import { toMarkdown, toJson, toSummary, compareReports, toCsvRow, toSarif, topFixRules, CSV_HEADER } from '../src/report.js';
+import { RULES, SCORING } from '../rules/catalog.js';
 
 const exec = promisify(execFile);
 const tmp = path.join(process.cwd(), 'tests', '.tmp');
@@ -73,7 +76,7 @@ test('legitimate ColSpan tables are not reported as irregular', async () => {
 });
 
 // --- headings --------------------------------------------------------------
-test('generic H heading structure is recognised', async () => {
+test('generic H heading structure is recognized', async () => {
   const report = await auditPdf(files.strongH);
   const ids = ruleIds(report);
   assert.ok(!ids.has('headings.none'), 'generic H tags are headings');
@@ -280,4 +283,135 @@ test('CLI baseline suppresses matching findings for the exit code', async () => 
 test('the CLI entry point can start the MCP server with --mcp', async () => {
   const { stdout } = await exec(process.execPath, ['bin/cli.js', '--version'], { cwd: process.cwd() });
   assert.equal(stdout.trim(), VERSION);
+});
+
+// --- v0.3.0 manifest, catalog, en-US, accuracy & new modules ---------------
+test('package.json, server.json, VERSION and SCORING catalog stay in lockstep', async () => {
+  const pkg = JSON.parse(await fs.readFile(path.join(process.cwd(), 'package.json'), 'utf8'));
+  const server = JSON.parse(await fs.readFile(path.join(process.cwd(), 'server.json'), 'utf8'));
+  assert.equal(pkg.version, VERSION);
+  assert.equal(server.version, pkg.version);
+  assert.equal(server.packages[0].version, pkg.version);
+  assert.equal(server.name, pkg.mcpName);
+  assert.equal(server.packages[0].identifier, pkg.name);
+  assert.ok(server.description.length <= 100, `server.json description exceeds 100 chars (${server.description.length})`);
+  const ruleIdsSet = new Set(RULES.map((rule) => rule.id));
+  for (const id of ruleIdsSet) assert.ok(SCORING[id], `missing SCORING entry for ${id}`);
+  for (const id of Object.keys(SCORING)) assert.ok(ruleIdsSet.has(id), `orphan SCORING entry for ${id}`);
+});
+
+test('source files and README use American English (en-US)', async () => {
+  const ukPattern = /\b(colour|penalised|theatre|recognised|behaviour|organisation|favour|analyse|labelled|cancelled)\b/i;
+  const targets = [
+    path.join(process.cwd(), 'README.md'),
+    path.join(process.cwd(), 'rules', 'catalog.js'),
+    ...(await fs.readdir(path.join(process.cwd(), 'src'))).filter((name) => name.endsWith('.js')).map((name) => path.join(process.cwd(), 'src', name)),
+  ];
+  for (const file of targets) {
+    const content = await fs.readFile(file, 'utf8');
+    const match = ukPattern.exec(content);
+    assert.equal(match, null, `found UK spelling "${match && match[0]}" in ${path.basename(file)}`);
+  }
+});
+
+test('aggregated findings carry tier and topFixRules ranks blocking ahead of polish', async () => {
+  const report = await auditPdf(files.formTree);
+  const fieldsFinding = report.findings.find((entry) => entry.ruleId === 'fields.accessible-name');
+  assert.ok(fieldsFinding);
+  assert.equal(fieldsFinding.tier, 'blocking');
+  const top = topFixRules(report, 3);
+  assert.equal(top[0].tier, 'blocking');
+});
+
+test('multiple numbered H1-H6 siblings under Document do not fail struct.heading-structure', async () => {
+  const report = await auditPdf(files.documentWrapperHeadings);
+  assert.ok(!ruleIds(report).has('struct.heading-structure'));
+});
+
+test('RowSpan tables are not reported as irregular', async () => {
+  const report = await auditPdf(files.rowSpanTable);
+  assert.ok(!ruleIds(report).has('tables.irregular'));
+});
+
+test('named-property /Figure /MC1 BDC images are not reported as untagged', async () => {
+  const report = await auditPdf(files.namedPropImage);
+  assert.ok(!ruleIds(report).has('figures.untagged-images'));
+  const orphanCheck = report.checks.find((check) => check.id === 'order.mcid-orphan');
+  assert.equal(orphanCheck.status, 'pass');
+});
+
+test('HTML report footer links cleanly to the canonical page with zero UTM params', async () => {
+  const report = await auditPdf(files.clean);
+  const html = renderHtml(report);
+  assert.match(html, /href="https:\/\/remediatepdf\.com\/open\/pdf-a11y-audit"/);
+  assert.doesNotMatch(html, /utm_/);
+});
+
+test('inspectPdf returns structured headings, forms, figures, tables, fonts and respects sections filter', async () => {
+  const full = await inspectPdf(files.formTree);
+  assert.equal(full.forms.total, 2);
+  assert.equal(full.forms.missingAccessibleName, 2);
+  assert.ok(full.metadata.tagged);
+  const filtered = await inspectPdf(files.documentWrapperHeadings, { sections: ['headings'] });
+  assert.deepEqual(filtered.sectionsIncluded, ['headings']);
+  assert.equal(filtered.headings.total, 3);
+  assert.equal(filtered.forms, undefined);
+});
+
+test('validateWithVerapdf handles missing binary cleanly and parses veraPDF JSON output', async () => {
+  const missing = await validateWithVerapdf(files.clean, { verapdfPath: 'definitely-nonexistent-verapdf-bin' });
+  assert.equal(missing.available, false);
+  assert.equal(missing.compliant, null);
+  assert.match(missing.installHint, /verapdf\.org/);
+
+  const mockBin = path.join(tmp, 'mock-verapdf.mjs');
+  const mockPayload = {
+    report: {
+      jobs: [{
+        validationResult: [{
+          compliant: false,
+          profileName: 'PDF/UA-1 validation profile',
+          statement: 'PDF file is not compliant with Validation Profile requirements.',
+          details: {
+            passedRules: 100,
+            failedRules: 1,
+            passedChecks: 500,
+            failedChecks: 2,
+            ruleSummaries: [{
+              status: 'failed',
+              clause: '7.1',
+              testNumber: 3,
+              specification: 'ISO 14289-1:2014',
+              description: 'Document language missing.',
+              failedChecks: 2,
+              passedChecks: 0,
+            }],
+          },
+        }],
+      }],
+    },
+  };
+  await fs.writeFile(mockBin, `#!/usr/bin/env node\nprocess.stdout.write(${JSON.stringify(JSON.stringify(mockPayload))});\nprocess.exit(1);\n`);
+  await fs.chmod(mockBin, 0o755);
+  const parsed = await validateWithVerapdf(files.clean, { verapdfPath: mockBin, flavour: 'ua1' });
+  assert.equal(parsed.available, true);
+  assert.equal(parsed.compliant, false);
+  assert.equal(parsed.failedRules, 1);
+  assert.equal(parsed.failures[0].clause, '7.1');
+});
+
+test('CLI --inspect works and multi-file --format json emits valid JSON and fails soft', async () => {
+  const inspectOut = await exec(process.execPath, ['bin/cli.js', files.documentWrapperHeadings, '--inspect', '--format', 'json'], { cwd: process.cwd() });
+  const inspected = JSON.parse(inspectOut.stdout);
+  assert.equal(inspected.headings.total, 3);
+
+  const batchDir = path.join(tmp, 'cli-batch');
+  await fs.mkdir(batchDir, { recursive: true });
+  await fs.copyFile(files.clean, path.join(batchDir, 'clean.pdf'));
+  await fs.writeFile(path.join(batchDir, 'broken.pdf'), 'not a valid pdf');
+  const batchOut = await exec(process.execPath, ['bin/cli.js', batchDir, '--format', 'json', '--fail-on', 'none'], { cwd: process.cwd() });
+  const batch = JSON.parse(batchOut.stdout);
+  assert.equal(batch.count, 1);
+  assert.equal(batch.failed, 1);
+  assert.equal(batch.reports[0].file.name, 'clean.pdf');
 });

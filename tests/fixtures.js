@@ -361,6 +361,73 @@ async function makeImageTagging({ artifactOnly = false } = {}) {
   return doc.save();
 }
 
+async function makeDocumentWrapperHeadings() {
+  const doc = await PDFDocument.create();
+  const { ctx, root, rootRef } = basePageDoc(doc, { title: 'Wrapper headings fixture', withResources: false });
+  setMetadata(doc, 'Wrapper headings fixture');
+  const docElem = ctx.obj({ Type: PDFName.of('StructElem'), S: PDFName.of('Document'), P: rootRef });
+  const docRef = ctx.register(docElem);
+  const h1 = structElem(ctx, { role: 'H1', parent: docRef, actualText: 'Main Title' });
+  const p1 = structElem(ctx, { role: 'P', parent: docRef, actualText: 'Intro.' });
+  const h2a = structElem(ctx, { role: 'H2', parent: docRef, actualText: 'Section One' });
+  const p2 = structElem(ctx, { role: 'P', parent: docRef, actualText: 'Body.' });
+  const h2b = structElem(ctx, { role: 'H2', parent: docRef, actualText: 'Section Two' });
+  docElem.set(PDFName.of('K'), ctx.obj([h1, p1, h2a, p2, h2b]));
+  root.set(PDFName.of('K'), ctx.obj([docRef]));
+  root.set(PDFName.of('ParentTree'), ctx.register(ctx.obj({ Nums: [0, ctx.obj([])] })));
+  return doc.save();
+}
+
+async function makeRowSpanTable() {
+  const doc = await PDFDocument.create();
+  const { page, ctx, root, rootRef } = basePageDoc(doc, { title: 'RowSpan table fixture', withResources: false });
+  setMetadata(doc, 'RowSpan table fixture');
+  const table = ctx.obj({ Type: PDFName.of('StructElem'), S: PDFName.of('Table'), P: rootRef, Pg: page.ref });
+  const tableRef = ctx.register(table);
+  const tr1 = ctx.obj({ Type: PDFName.of('StructElem'), S: PDFName.of('TR'), P: tableRef, Pg: page.ref });
+  const tr1Ref = ctx.register(tr1);
+  const tr2 = ctx.obj({ Type: PDFName.of('StructElem'), S: PDFName.of('TR'), P: tableRef, Pg: page.ref });
+  const tr2Ref = ctx.register(tr2);
+  const thSpan = structElem(ctx, { role: 'TH', parent: tr1Ref, page, actualText: 'Group', attrs: { O: PDFName.of('Table'), Scope: PDFName.of('Row'), RowSpan: PDFNumber.of(2) } });
+  const td1 = structElem(ctx, { role: 'TD', parent: tr1Ref, page, actualText: 'Row 1' });
+  const td2 = structElem(ctx, { role: 'TD', parent: tr2Ref, page, actualText: 'Row 2' });
+  tr1.set(PDFName.of('K'), ctx.obj([thSpan, td1]));
+  tr2.set(PDFName.of('K'), ctx.obj([td2]));
+  table.set(PDFName.of('K'), ctx.obj([tr1Ref, tr2Ref]));
+  root.set(PDFName.of('K'), ctx.obj([tableRef]));
+  root.set(PDFName.of('ParentTree'), ctx.register(ctx.obj({ Nums: [0, ctx.obj([])] })));
+  return doc.save();
+}
+
+async function makeNamedPropImage() {
+  const doc = await PDFDocument.create();
+  const { page, ctx, root, rootRef } = basePageDoc(doc, { title: 'Named prop image fixture', withResources: true });
+  setMetadata(doc, 'Named prop image fixture');
+  const image = await doc.embedPng(TINY_PNG);
+  page.drawImage(image, { x: 40, y: 40, width: 60, height: 60 });
+  const xobjects = page.node.Resources().lookup(PDFName.of('XObject'));
+  const name = [...xobjects.dict.keys()][0].asString().replace(/^\//, '');
+  const lines = [
+    'q',
+    'BT /F1 12 Tf 72 740 Td',
+    '/P <</MCID 0>> BDC',
+    '(Body text with a tagged figure.) Tj',
+    'EMC',
+    'ET',
+    '100 0 0 100 40 500 cm',
+    '/Figure /MC1 BDC',
+    `/${name} Do`,
+    'EMC',
+    'Q',
+  ];
+  page.node.set(PDFName.of('Contents'), ctx.register(ctx.flateStream(lines.join('\n'))));
+  const p = structElem(ctx, { role: 'P', parent: rootRef, page, k: 0 });
+  const fig = structElem(ctx, { role: 'Figure', parent: rootRef, page, alt: 'Decorative chart', k: 1 });
+  root.set(PDFName.of('K'), ctx.obj([p, fig]));
+  root.set(PDFName.of('ParentTree'), ctx.register(ctx.obj({ Nums: [0, ctx.obj([p, fig])] })));
+  return doc.save();
+}
+
 export async function makeFixtures(dir) {
   await fs.mkdir(dir, { recursive: true });
   const untaggedDoc = await PDFDocument.create();
@@ -391,6 +458,9 @@ export async function makeFixtures(dir) {
     titleMismatch: path.join(dir, 'title-mismatch.pdf'),
     images: path.join(dir, 'images.pdf'),
     imagesArtifact: path.join(dir, 'images-artifact.pdf'),
+    documentWrapperHeadings: path.join(dir, 'document-wrapper-headings.pdf'),
+    rowSpanTable: path.join(dir, 'rowspan-table.pdf'),
+    namedPropImage: path.join(dir, 'named-prop-image.pdf'),
   };
   await fs.writeFile(files.untagged, await untaggedDoc.save());
   await fs.writeFile(files.taggedGood, await makeTagged(true));
@@ -409,5 +479,8 @@ export async function makeFixtures(dir) {
   await fs.writeFile(files.titleMismatch, await makeTitleMismatch());
   await fs.writeFile(files.images, await makeImageTagging({}));
   await fs.writeFile(files.imagesArtifact, await makeImageTagging({ artifactOnly: true }));
+  await fs.writeFile(files.documentWrapperHeadings, await makeDocumentWrapperHeadings());
+  await fs.writeFile(files.rowSpanTable, await makeRowSpanTable());
+  await fs.writeFile(files.namedPropImage, await makeNamedPropImage());
   return files;
 }

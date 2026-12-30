@@ -27,10 +27,10 @@ test.after(async () => {
   await fs.rm(tmp, { recursive: true, force: true });
 });
 
-test('MCP exposes six tools with output schemas, resources and a prompt', async () => {
+test('MCP exposes eight tools with output schemas, resources and two prompts', async () => {
   const tools = await client.listTools();
   const names = tools.tools.map((tool) => tool.name);
-  for (const name of ['audit_pdf', 'audit_batch', 'explain_finding', 'list_checks', 'compare_reports', 'render_report']) {
+  for (const name of ['audit_pdf', 'inspect_pdf_structure', 'audit_batch', 'validate_with_verapdf', 'explain_finding', 'list_checks', 'compare_reports', 'render_report']) {
     assert.ok(names.includes(name), `missing tool ${name}`);
   }
   const byName = Object.fromEntries(tools.tools.map((tool) => [tool.name, tool]));
@@ -38,14 +38,17 @@ test('MCP exposes six tools with output schemas, resources and a prompt', async 
   assert.equal(byName.audit_pdf.annotations.readOnlyHint, false);
   assert.equal(byName.audit_pdf.annotations.destructiveHint, true, 'audit_pdf can write or replace a file');
   assert.equal(byName.audit_batch.annotations.readOnlyHint, true);
+  assert.equal(byName.inspect_pdf_structure.annotations.readOnlyHint, true);
+  assert.equal(byName.validate_with_verapdf.annotations.readOnlyHint, true);
   const resources = await client.listResources();
   assert.ok(resources.resources.some((resource) => resource.uri === 'remediate://rules'));
   assert.ok(resources.resources.some((resource) => resource.uri === 'remediate://methodology'));
   const prompts = await client.listPrompts();
   assert.ok(prompts.prompts.some((prompt) => prompt.name === 'audit_and_plan'));
+  assert.ok(prompts.prompts.some((prompt) => prompt.name === 'triage_folder'));
 });
 
-test('server instructions explain the triage scores and local-only behaviour', async () => {
+test('server instructions explain the triage scores and local-only behavior', async () => {
   const instructions = client.getInstructions ? client.getInstructions() : '';
   const text = String(instructions || '');
   if (text) {
@@ -60,8 +63,18 @@ test('audit_pdf defaults to a compact summary with a structured envelope', async
   assert.match(text, /Blocking score/);
   assert.ok(text.length < 4000, `default output should be compact, got ${text.length} characters`);
   assert.ok(result.structuredContent && result.structuredContent.summary);
+  assert.ok(Array.isArray(result.structuredContent.topFixes));
+  assert.ok(result.structuredContent.topFixes.length > 0);
   assert.equal(result.structuredContent.summary.score, result.structuredContent.summary.blockingScore);
   assert.equal(result.structuredContent.summary.scoreModel, 'triage-2');
+});
+
+test('audit_pdf supports format sarif', async () => {
+  const result = await client.callTool({ name: 'audit_pdf', arguments: { path: files.taggedBad, format: 'sarif' } });
+  const sarif = JSON.parse(result.content[0].text);
+  assert.equal(sarif.version, '2.1.0');
+  assert.ok(sarif.runs[0].results.length > 0);
+  assert.ok(Array.isArray(result.structuredContent.topFixes));
 });
 
 test('audit_pdf json returns the full report and the score is cap-independent', async () => {
@@ -119,16 +132,45 @@ test('audit_batch follows symlinked PDFs with loop protection', async () => {
   assert.match(result.content[0].text, /linked\.pdf/);
 });
 
-test('explain_finding and list_checks expose structured rule data', async () => {
+test('explain_finding and list_checks expose structured rule data for automated and manual checks', async () => {
   const explained = await client.callTool({ name: 'explain_finding', arguments: { ruleId: 'figures.missing-alt' } });
   assert.match(explained.content[0].text, /Figure has no alternative text/);
   assert.equal(explained.structuredContent.tier, 'blocking');
+  assert.equal(explained.structuredContent.automated, true);
+  const manual = await client.callTool({ name: 'explain_finding', arguments: { ruleId: 'manual.color-contrast' } });
+  assert.notEqual(manual.isError, true);
+  assert.equal(manual.structuredContent.automated, false);
+  assert.equal(manual.structuredContent.tier, 'info');
+  assert.ok(manual.structuredContent.guidance);
   const checks = await client.callTool({ name: 'list_checks', arguments: { tier: 'blocking', severity: 'critical' } });
   assert.ok(checks.structuredContent.count > 0);
   for (const entry of checks.structuredContent.checks) {
     assert.equal(entry.tier, 'blocking');
     assert.equal(entry.severity, 'critical');
   }
+});
+
+test('inspect_pdf_structure returns structured sections and markdown', async () => {
+  const filtered = await client.callTool({
+    name: 'inspect_pdf_structure',
+    arguments: { path: files.formTree, sections: ['forms', 'metadata'] },
+  });
+  assert.notEqual(filtered.isError, true);
+  assert.match(filtered.content[0].text, /## Form fields/);
+  assert.equal(filtered.structuredContent.forms.total, 2);
+  assert.equal(filtered.structuredContent.metadata.tagged, true);
+  assert.deepEqual(filtered.structuredContent.sectionsIncluded, ['forms', 'metadata']);
+});
+
+test('validate_with_verapdf returns clean unavailable guidance when binary is missing', async () => {
+  const result = await client.callTool({
+    name: 'validate_with_verapdf',
+    arguments: { path: files.clean, verapdfPath: 'definitely-nonexistent-verapdf-bin' },
+  });
+  assert.notEqual(result.isError, true);
+  assert.equal(result.structuredContent.available, false);
+  assert.equal(result.structuredContent.compliant, null);
+  assert.match(result.content[0].text, /unavailable/i);
 });
 
 test('compare_reports refuses different documents and compares matching ones', async () => {
